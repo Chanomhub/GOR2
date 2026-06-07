@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -64,6 +65,7 @@ var (
 	r2VideoPublicURL  = getEnv("R2_VIDEO_PUBLIC_URL", "")
 
 	s3Client          *s3.Client
+	backendAPIURL     = getEnv("BACKEND_API_URL", "http://localhost:3000")
 )
 
 // S3Config helper struct
@@ -195,6 +197,7 @@ func main() {
 
 	r2VideoBucketName = getEnv("R2_VIDEO_BUCKET_NAME", "")
 	r2VideoPublicURL = getEnv("R2_VIDEO_PUBLIC_URL", "")
+	backendAPIURL = getEnv("BACKEND_API_URL", "http://localhost:3000")
 
 	// Check for required environment variables
 	if r2AccountID == "" || r2AccessKeyID == "" || r2SecretAccessKey == "" || r2BucketName == "" || r2PublicURL == "" {
@@ -242,6 +245,7 @@ func main() {
 		authorized.POST("/upload/part", uploadPartHandler)
 		authorized.POST("/upload/complete", completeMultipartUploadHandler)
 		authorized.POST("/upload/abort", abortMultipartUploadHandler)
+		authorized.DELETE("/delete", deleteHandler)
 	}
 
 	log.Println("Server started at http://localhost:8080")
@@ -439,6 +443,13 @@ func uploadHandler(c *gin.Context) {
 	})
 
 	if err == nil {
+		authHeader := c.GetHeader("Authorization")
+		regBucket := targetBucketType
+		if regBucket == "" {
+			regBucket = "images"
+		}
+		go registerAssetInBackend(authHeader, objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket)
+
 		c.JSON(http.StatusOK, gin.H{
 			"message":  "File already exists",
 			"url":      objectKey,
@@ -466,6 +477,13 @@ func uploadHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to upload file to storage"})
 		return
 	}
+
+	authHeader := c.GetHeader("Authorization")
+	regBucket := targetBucketType
+	if regBucket == "" {
+		regBucket = "images"
+	}
+	go registerAssetInBackend(authHeader, objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":  "File uploaded successfully",
@@ -638,6 +656,13 @@ func completeMultipartUploadHandler(c *gin.Context) {
 		return
 	}
 
+	authHeader := c.GetHeader("Authorization")
+	regBucket := req.BucketType
+	if regBucket == "" {
+		regBucket = "storage"
+	}
+	go registerAssetInBackend(authHeader, req.Key, fmt.Sprintf("%s/%s", cfg.PublicURL, req.Key), regBucket)
+
 	c.JSON(http.StatusOK, gin.H{
 		"message":  "Upload completed successfully",
 		"key":      req.Key,
@@ -711,3 +736,77 @@ func getEnv(key, fallback string) string {
 	}
 	return fallback
 }
+
+func deleteHandler(c *gin.Context) {
+	key := c.Query("key")
+	targetBucketType := c.Query("bucket")
+	isVideoStr := c.Query("isVideo")
+
+	if key == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "key query parameter is required"})
+		return
+	}
+
+	isVideo := isVideoStr == "true"
+	cfg, err := getS3Config(targetBucketType, isVideo)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+		return
+	}
+
+	_, err = cfg.Client.DeleteObject(context.TODO(), &s3.DeleteObjectInput{
+		Bucket: aws.String(cfg.Bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to delete object: %v", err)})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "Object deleted successfully"})
+}
+
+func registerAssetInBackend(authHeader string, key string, fullUrl string, bucket string) {
+	if backendAPIURL == "" {
+		log.Println("BACKEND_API_URL is not set; skipping asset registration")
+		return
+	}
+
+	payload := map[string]string{
+		"key":    key,
+		"url":    fullUrl,
+		"bucket": bucket,
+	}
+	jsonPayload, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("Failed to marshal asset registration payload: %v", err)
+		return
+	}
+
+	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/assets", backendAPIURL), bytes.NewBuffer(jsonPayload))
+	if err != nil {
+		log.Printf("Failed to create registration request: %v", err)
+		return
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("Failed to call asset registration: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		log.Printf("Asset registration returned status %d: %s", resp.StatusCode, string(bodyBytes))
+	} else {
+		log.Printf("Asset successfully registered in backend: key=%s", key)
+	}
+}
+
