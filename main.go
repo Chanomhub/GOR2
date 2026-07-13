@@ -24,30 +24,50 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/gabriel-vasile/mimetype"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/h2non/filetype"
 	"github.com/joho/godotenv"
 	_ "golang.org/x/image/webp"
 )
 
+// ---------------------------------------------------------------------------
+// Bucket types
+// ---------------------------------------------------------------------------
+
+type BucketType string
+
 const (
-	maxFileSize      = 10 * 1024 * 1024  // 10 MB for images
-	maxVideoSize     = 500 * 1024 * 1024 // 500 MB for videos
+	BucketImages  BucketType = ""        // default bucket, images/media -> cdn.chanomhub.com
+	BucketStorage BucketType = "storage" // game files -> storage.chanomhub.com
+	BucketFonts   BucketType = "fonts"   // fonts -> fonts.chanomhub.com
+)
+
+const (
+	maxFileSize    = 10 * 1024 * 1024   // 10 MB for images
+	maxVideoSize   = 500 * 1024 * 1024  // 500 MB for videos
+	maxStorageSize = 1000 * 1024 * 1024 // 1 GB for game storage
+	maxFontSize    = 20 * 1024 * 1024   // 20 MB for fonts
+
+	sniffLen      = 3072             // bytes read from the start of the upload for type sniffing
+	s3PartSize    = 10 * 1024 * 1024 // 10 MB multipart chunks to R2
+	s3Concurrency = 3
 )
 
 var (
 	// jwtSecret is required for security
-	jwtSecret         = getEnv("JWT_SECRET", "")
+	jwtSecret = getEnv("JWT_SECRET", "")
 
 	// --- Domain Mapping Documentation ---
 	// r2PublicURL (Images/Media)       -> cdn.chanomhub.com
 	// r2StoragePublicURL (Game Files)  -> storage.chanomhub.com
-	// r2VideoPublicURL (Videos)        -> vidoes.chanomhub.com
+	// r2VideoPublicURL (Videos)        -> videos.chanomhub.com
+	// r2FontsPublicURL (Fonts)         -> fonts.chanomhub.com
 	// ------------------------------------
 
 	r2AccountID       = getEnv("R2_ACCOUNT_ID", "")
@@ -56,55 +76,61 @@ var (
 	r2BucketName      = getEnv("R2_BUCKET_NAME", "")
 	r2PublicURL       = getEnv("R2_PUBLIC_URL", "")
 
-	// New storage bucket for games
 	r2StorageBucketName = getEnv("R2_STORAGE_BUCKET_NAME", "")
 	r2StoragePublicURL  = getEnv("R2_STORAGE_PUBLIC_URL", "")
 
-	// New video bucket
 	r2VideoBucketName = getEnv("R2_VIDEO_BUCKET_NAME", "")
 	r2VideoPublicURL  = getEnv("R2_VIDEO_PUBLIC_URL", "")
 
-	s3Client          *s3.Client
-	backendAPIURL     = getEnv("BACKEND_API_URL", "http://localhost:3000")
+	r2FontsBucketName = getEnv("R2_FONTS_BUCKET_NAME", "")
+	r2FontsPublicURL  = getEnv("R2_FONTS_PUBLIC_URL", "")
+
+	s3Client      *s3.Client
+	s3Uploader    *manager.Uploader
+	backendAPIURL = getEnv("BACKEND_API_URL", "http://localhost:3000")
+
+	genericSlugs = map[string]bool{
+		"misc": true, "unknown": true, "pending": true, "unnamed-game": true,
+	}
 )
 
-// S3Config helper struct
+// ---------------------------------------------------------------------------
+// S3 / R2 config resolution
+// ---------------------------------------------------------------------------
+
 type S3Config struct {
 	Client    *s3.Client
 	Bucket    string
 	PublicURL string
 }
 
-func getS3Config(targetBucketType string, isVideo bool) (*S3Config, error) {
-	var targetClient *s3.Client
-	var targetBucket string
-	var targetPublicURL string
+func getS3Config(targetBucketType BucketType, isVideo bool) (*S3Config, error) {
+	switch targetBucketType {
+	case BucketFonts:
+		if r2FontsBucketName == "" {
+			return nil, errors.New("fonts bucket is not configured")
+		}
+		return &S3Config{Client: s3Client, Bucket: r2FontsBucketName, PublicURL: r2FontsPublicURL}, nil
 
-	if targetBucketType == "storage" {
+	case BucketStorage:
 		if r2StorageBucketName == "" {
 			return nil, errors.New("storage bucket is not configured")
 		}
-		targetClient = s3Client
-		targetBucket = r2StorageBucketName
-		targetPublicURL = r2StoragePublicURL
-	} else if isVideo {
-		if r2VideoBucketName == "" {
-			return nil, errors.New("video upload service is not configured")
-		}
-		targetClient = s3Client
-		targetBucket = r2VideoBucketName
-		targetPublicURL = r2VideoPublicURL
-	} else {
-		targetClient = s3Client
-		targetBucket = r2BucketName
-		targetPublicURL = r2PublicURL
-	}
+		return &S3Config{Client: s3Client, Bucket: r2StorageBucketName, PublicURL: r2StoragePublicURL}, nil
 
-	return &S3Config{
-		Client:    targetClient,
-		Bucket:    targetBucket,
-		PublicURL: targetPublicURL,
-	}, nil
+	default:
+		if isVideo {
+			if r2VideoBucketName == "" {
+				return nil, errors.New("video upload service is not configured")
+			}
+			return &S3Config{Client: s3Client, Bucket: r2VideoBucketName, PublicURL: r2VideoPublicURL}, nil
+		}
+		return &S3Config{Client: s3Client, Bucket: r2BucketName, PublicURL: r2PublicURL}, nil
+	}
+}
+
+func isGenericSlug(slug string) bool {
+	return genericSlugs[strings.ToLower(slug)]
 }
 
 func generateObjectKey(pathPrefix, gameSlug, fileName, shortHash string) string {
@@ -112,7 +138,6 @@ func generateObjectKey(pathPrefix, gameSlug, fileName, shortHash string) string 
 	year := now.Year()
 	month := int(now.Month())
 
-	// No mandatory 'public' prefix anymore. Starts from root unless pathPrefix is given.
 	prefix := ""
 	if pathPrefix != "" {
 		prefix = strings.Trim(pathPrefix, "/")
@@ -123,47 +148,36 @@ func generateObjectKey(pathPrefix, gameSlug, fileName, shortHash string) string 
 
 	// Final Structure: [prefix/][game-slug/]year/month/[hash/]safe_name
 	var parts []string
-	
+
 	if prefix != "" {
 		parts = append(parts, prefix)
 	}
-	
 	if gameSlug != "" && !isGenericSlug(gameSlug) {
 		parts = append(parts, gameSlug)
 	}
-	
 	parts = append(parts, fmt.Sprintf("%d/%02d", year, month))
-	
 	if shortHash != "" {
 		parts = append(parts, shortHash)
 	} else {
 		parts = append(parts, fmt.Sprintf("%d", time.Now().UnixNano()))
 	}
-	
 	parts = append(parts, safeName)
 
 	return strings.Join(parts, "/")
 }
 
-func isGenericSlug(slug string) bool {
-	lower := strings.ToLower(slug)
-	return lower == "misc" || lower == "unknown" || lower == "pending" || lower == "unnamed-game"
-}
+// ---------------------------------------------------------------------------
+// R2 client setup
+// ---------------------------------------------------------------------------
 
-// R2Uploader struct holds the S3 client
-type R2Uploader struct {
-	Client *s3.Client
-}
-
-// NewR2Uploader creates a new R2 uploader
-func NewR2Uploader() (*R2Uploader, error) {
+func NewR2Client() (*s3.Client, error) {
 	r2Resolver := aws.EndpointResolverWithOptionsFunc(func(service, region string, options ...interface{}) (aws.Endpoint, error) {
 		return aws.Endpoint{
 			URL: fmt.Sprintf("https://%s.r2.cloudflarestorage.com", r2AccountID),
 		}, nil
 	})
 
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
+	cfg, err := config.LoadDefaultConfig(context.Background(),
 		config.WithEndpointResolverWithOptions(r2Resolver),
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(r2AccessKeyID, r2SecretAccessKey, "")),
 		config.WithRegion("auto"),
@@ -172,19 +186,19 @@ func NewR2Uploader() (*R2Uploader, error) {
 		return nil, fmt.Errorf("failed to load AWS config: %w", err)
 	}
 
-	return &R2Uploader{
-		Client: s3.NewFromConfig(cfg),
-	}, nil
+	return s3.NewFromConfig(cfg), nil
 }
 
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
 
 func main() {
-	// Load .env file
 	if err := godotenv.Load(); err != nil {
 		log.Println("No .env file found, using environment variables")
 	}
 
-	// Re-evaluate variables after loading .env
+	// Re-evaluate after loading .env
 	jwtSecret = getEnv("JWT_SECRET", "")
 	r2AccountID = getEnv("R2_ACCOUNT_ID", "")
 	r2AccessKeyID = getEnv("R2_ACCESS_KEY_ID", "")
@@ -197,50 +211,50 @@ func main() {
 
 	r2VideoBucketName = getEnv("R2_VIDEO_BUCKET_NAME", "")
 	r2VideoPublicURL = getEnv("R2_VIDEO_PUBLIC_URL", "")
+	r2FontsBucketName = getEnv("R2_FONTS_BUCKET_NAME", "")
+	r2FontsPublicURL = getEnv("R2_FONTS_PUBLIC_URL", "")
 	backendAPIURL = getEnv("BACKEND_API_URL", "http://localhost:3000")
 
-	// Check for required environment variables
 	if r2AccountID == "" || r2AccessKeyID == "" || r2SecretAccessKey == "" || r2BucketName == "" || r2PublicURL == "" {
 		log.Fatal("Missing required environment variables for R2")
 	}
-
 	if jwtSecret == "" {
 		log.Fatal("JWT_SECRET is required for security")
 	}
-
 	if r2VideoBucketName == "" || r2VideoPublicURL == "" {
 		log.Println("Warning: Missing required environment variables for R2 Video. Video uploads will not work.")
 	}
 
-	uploader, err := NewR2Uploader()
+	client, err := NewR2Client()
 	if err != nil {
-		log.Fatalf("Failed to create R2 uploader: %v", err)
+		log.Fatalf("Failed to create R2 client: %v", err)
 	}
-	s3Client = uploader.Client
+	s3Client = client
+	s3Uploader = manager.NewUploader(s3Client, func(u *manager.Uploader) {
+		u.PartSize = s3PartSize
+		u.Concurrency = s3Concurrency
+	})
 
 	router := gin.Default()
 
-	// CORS middleware
-	config := cors.DefaultConfig()
-	config.AllowOrigins = []string{
+	corsCfg := cors.DefaultConfig()
+	corsCfg.AllowOrigins = []string{
 		"http://localhost:3000",
 		"http://localhost:3001",
 		"https://chanomhub.com",
 		"https://www.chanomhub.com",
 	}
-	config.AllowMethods = []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}
-	config.AllowHeaders = []string{"Origin", "Content-Type", "Accept", "Authorization"}
-	config.AllowCredentials = true
-	router.Use(cors.New(config))
+	corsCfg.AllowMethods = []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}
+	corsCfg.AllowHeaders = []string{"Origin", "Content-Type", "Accept", "Authorization"}
+	corsCfg.AllowCredentials = true
+	router.Use(cors.New(corsCfg))
 
 	router.GET("/health", healthCheckHandler)
 
-	// Protected routes
 	authorized := router.Group("/")
 	authorized.Use(JWTMiddleware())
 	{
 		authorized.POST("/upload", uploadHandler)
-		// Chunked/Multipart Upload Routes
 		authorized.POST("/upload/initiate", initiateMultipartUploadHandler)
 		authorized.POST("/upload/part", uploadPartHandler)
 		authorized.POST("/upload/complete", completeMultipartUploadHandler)
@@ -254,6 +268,10 @@ func main() {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
 func JWTMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		authHeader := c.GetHeader("Authorization")
@@ -262,31 +280,33 @@ func JWTMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		// Handle potential double Bearer prefix or weird formatting from backend/some clients
-		// Examples: "Bearer Bearer eyJ...", "Bearer Authorization: Bearer eyJ...", "Bearer Bearer Bearer eyJ..."
+		// NOTE: some upstream callers occasionally double-wrap this header
+		// (e.g. "Bearer Authorization: Bearer eyJ..."). Ideally this gets fixed
+		// at the source (the backend forwarding the header). Until then, this
+		// loop normalizes it defensively.
 		authHeader = strings.TrimSpace(authHeader)
 		for {
-			if strings.HasPrefix(authHeader, "Bearer ") {
+			switch {
+			case strings.HasPrefix(authHeader, "Bearer "):
 				authHeader = strings.TrimPrefix(authHeader, "Bearer ")
-			} else if strings.HasPrefix(authHeader, "Authorization: ") {
+			case strings.HasPrefix(authHeader, "Authorization: "):
 				authHeader = strings.TrimPrefix(authHeader, "Authorization: ")
-			} else {
-				break
+			default:
+				goto done
 			}
 			authHeader = strings.TrimSpace(authHeader)
 		}
-		// Put it back to a single "Bearer {token}" for the next split logic
+	done:
 		authHeader = "Bearer " + authHeader
 
 		parts := strings.SplitN(authHeader, " ", 2)
-		if !(len(parts) == 2 && parts[0] == "Bearer") {
+		if len(parts) != 2 || parts[0] != "Bearer" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Authorization header must be in 'Bearer {token}' format"})
 			return
 		}
 
 		tokenString := parts[1]
 		token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-			// Validate the signing method
 			if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 			}
@@ -298,7 +318,6 @@ func JWTMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		// Optionally set user information in context
 		if claims, ok := token.Claims.(jwt.MapClaims); ok {
 			c.Set("user_id", claims["sub"])
 			c.Set("username", claims["username"])
@@ -312,12 +331,22 @@ func healthCheckHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
-func uploadHandler(c *gin.Context) {
-	// 0. Determine Target Bucket and Path
-	targetBucketType := c.Query("bucket") // e.g. "storage"
-	pathPrefix := c.Query("path")         // e.g. "public" or "premium"
+// ---------------------------------------------------------------------------
+// Upload (single streaming handler, no client-driven chunking)
+// ---------------------------------------------------------------------------
+//
+// Large files are spooled to a temp file on disk (not buffered fully in
+// memory) while computing the sha256 hash for dedup, then handed to
+// s3manager.Uploader, which performs its own multipart upload to R2 with
+// bounded memory usage (s3PartSize per part, s3Concurrency parts in flight).
 
-	// Try getting 'image' first, then 'file'
+func uploadHandler(c *gin.Context) {
+	ctx := c.Request.Context()
+
+	targetBucketType := BucketType(c.Query("bucket"))
+	pathPrefix := c.Query("path")
+	gameSlug := c.Query("game")
+
 	file, header, err := c.Request.FormFile("image")
 	if err != nil {
 		file, header, err = c.Request.FormFile("file")
@@ -328,162 +357,159 @@ func uploadHandler(c *gin.Context) {
 	}
 	defer file.Close()
 
-	// 1. Initial Type Detection to determine max size
-	// We read the first 261 bytes to detect type
-	head := make([]byte, 261)
-	if _, err := file.Read(head); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read file header"})
-		return
-	}
-	// Seek back to start
-	if _, err := file.Seek(0, 0); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to reset file pointer"})
-		return
-	}
-
-	kind, _ := filetype.Match(head)
-	// Relaxed type checking for storage bucket
-	if targetBucketType != "storage" {
-		if kind == filetype.Unknown {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Unknown file type"})
-			return
-		}
-	}
-
-	isVideo := false
-	if kind != filetype.Unknown && strings.HasPrefix(kind.MIME.Value, "video/") {
-		isVideo = true
-	} else if targetBucketType != "storage" && !strings.HasPrefix(kind.MIME.Value, "image/") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid file type. Only images and videos are allowed."})
-		return
-	}
-
-	// 2. Validate Size
-	limit := maxFileSize
-	if isVideo {
-		limit = maxVideoSize
-	}
-	if targetBucketType == "storage" {
-		// Allow larger files for game storage
-		limit = 1000 * 1024 * 1024 // 1 GB limit for storage
-	}
-
-	if header.Size > int64(limit) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("File size exceeds the limit of %d MB", limit/1024/1024)})
-		return
-	}
-
-	// 3. Read file into buffer
-	buf := bytes.NewBuffer(nil)
-	if _, err := io.Copy(buf, file); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read file buffer"})
-		return
-	}
-	fileBytes := buf.Bytes()
-
-	// 4. Detailed Validation
-	ext := strings.ToLower(filepath.Ext(header.Filename))
-
-	if targetBucketType != "storage" {
-		if isVideo {
-			// Valid video extensions
-			allowedVideo := map[string]bool{".mp4": true, ".webm": true, ".mov": true, ".mkv": true, ".avi": true}
-			if !allowedVideo[ext] {
-				// We still allow it if filetype detected it as video
-			}
-		} else {
-			// Image Security Check: Decode Config
-			fileReader := bytes.NewReader(fileBytes)
-			_, _, err = image.DecodeConfig(fileReader)
-			if err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid image file: not a valid image or format is corrupted"})
-				return
-			}
-		}
-	}
-
-	// Double check MIME
-	contentType := kind.MIME.Value
-	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = getContentType(ext)
-	}
-
-	// 5. Deduplication & Upload
-	gameSlug := c.Query("game")
-	if targetBucketType == "storage" {
+	if targetBucketType == BucketStorage {
 		if gameSlug == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "game slug is required for storage bucket"})
 			return
 		}
-		// Block generic slugs
-		genericSlugs := map[string]bool{"misc": true, "unknown": true, "pending": true, "unnamed-game": true}
-		if genericSlugs[strings.ToLower(gameSlug)] {
+		if isGenericSlug(gameSlug) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "generic game slugs are not allowed for storage bucket"})
 			return
 		}
 	}
 
-	hash := sha256.Sum256(fileBytes)
-	hashString := hex.EncodeToString(hash[:])
-	shortHash := hashString[:8]
+	// 1. Sniff the first bytes to classify the file type before touching disk.
+	head := make([]byte, sniffLen)
+	n, readErr := io.ReadFull(file, head)
+	if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read file header"})
+		return
+	}
+	head = head[:n]
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to reset file pointer"})
+		return
+	}
 
-	objectKey := generateObjectKey(pathPrefix, gameSlug, header.Filename, shortHash)
+	mtype := mimetype.Detect(head)
+	contentType := mtype.String()
+	isImage := strings.HasPrefix(contentType, "image/")
+	isVideo := strings.HasPrefix(contentType, "video/")
 
-	// Determine Target Config
+	if targetBucketType != BucketStorage && targetBucketType != BucketFonts {
+		if !isImage && !isVideo {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid file type. Only images and videos are allowed."})
+			return
+		}
+	}
+
+	// 2. Enforce size limit based on classification, using the already-known
+	// multipart size (no need to read the whole body first).
+	limit := maxFileSize
+	switch {
+	case targetBucketType == BucketStorage:
+		limit = maxStorageSize
+	case targetBucketType == BucketFonts:
+		limit = maxFontSize
+	case isVideo:
+		limit = maxVideoSize
+	}
+	if header.Size > int64(limit) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("File size exceeds the limit of %d MB", limit/1024/1024)})
+		return
+	}
+
+	// 3. Security checks that only need the sniffed head bytes.
+	if targetBucketType == BucketFonts {
+		if err := checkFontSecurity(head); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
+	// 4. Spool to a temp file while hashing, instead of buffering in memory.
+	tmpFile, err := os.CreateTemp("", "upload-*.tmp")
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create temp file"})
+		return
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+	defer tmpFile.Close()
+
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmpFile, hasher), file); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to spool file to disk"})
+		return
+	}
+
+	// 5. Image content validation (decode, not just header sniff) for non-storage buckets.
+	if targetBucketType != BucketStorage && targetBucketType != BucketFonts && isImage {
+		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to seek temp file"})
+			return
+		}
+		if _, _, err := image.DecodeConfig(tmpFile); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid image file: not a valid image or format is corrupted"})
+			return
+		}
+	}
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to seek temp file"})
+		return
+	}
+
+	if contentType == "" || contentType == "application/octet-stream" {
+		contentType = getContentType(strings.ToLower(filepath.Ext(header.Filename)))
+	}
+
+	// 6. Build the object key.
+	var objectKey string
+	if targetBucketType == BucketFonts {
+		if pathPrefix == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "path prefix (engine/version/lang/slug) is required for fonts bucket"})
+			return
+		}
+		re := regexp.MustCompile(`[^a-zA-Z0-9.\-_/]`)
+		safePrefix := re.ReplaceAllString(pathPrefix, "_")
+		safeFilename := re.ReplaceAllString(header.Filename, "_")
+		objectKey = strings.Trim(safePrefix, "/") + "/" + safeFilename
+	} else {
+		hashString := hex.EncodeToString(hasher.Sum(nil))
+		shortHash := hashString[:8]
+		objectKey = generateObjectKey(pathPrefix, gameSlug, header.Filename, shortHash)
+	}
+
 	cfg, err := getS3Config(targetBucketType, isVideo)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 		return
 	}
 
-	// Check existence
-	_, err = cfg.Client.HeadObject(context.TODO(), &s3.HeadObjectInput{
+	// 7. Dedup check.
+	_, err = cfg.Client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(cfg.Bucket),
 		Key:    aws.String(objectKey),
 	})
-
 	if err == nil {
-		authHeader := c.GetHeader("Authorization")
-		regBucket := targetBucketType
-		if regBucket == "" {
-			regBucket = "images"
-		}
-		go registerAssetInBackend(authHeader, objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket)
-
-		c.JSON(http.StatusOK, gin.H{
-			"message":  "File already exists",
-			"url":      objectKey,
-			"filename": header.Filename,
-			"full_url": fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey),
-		})
+		respondExisting(c, cfg, objectKey, header.Filename, string(targetBucketType))
 		return
 	}
-
 	var apiError smithy.APIError
 	if !errors.As(err, &apiError) || apiError.ErrorCode() != "NotFound" {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to check for file existence"})
 		return
 	}
 
-	// Upload
-	_, err = cfg.Client.PutObject(context.TODO(), &s3.PutObjectInput{
+	// 8. Stream the upload from the temp file (bounded memory, internal multipart).
+	if _, err := s3Uploader.Upload(ctx, &s3.PutObjectInput{
 		Bucket:      aws.String(cfg.Bucket),
 		Key:         aws.String(objectKey),
-		Body:        bytes.NewReader(fileBytes),
+		Body:        tmpFile,
 		ContentType: aws.String(contentType),
-		ACL:         "public-read", // B2 supports S3 ACLs usually
-	})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to upload file to storage"})
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to upload file to storage: %v", err)})
 		return
 	}
 
-	authHeader := c.GetHeader("Authorization")
-	regBucket := targetBucketType
+	regBucket := string(targetBucketType)
 	if regBucket == "" {
 		regBucket = "images"
 	}
-	go registerAssetInBackend(authHeader, objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket)
+	if regErr := registerAssetInBackend(ctx, c.GetHeader("Authorization"), objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket); regErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("File uploaded to storage but failed to register asset in database: %v", regErr)})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":  "File uploaded successfully",
@@ -493,23 +519,96 @@ func uploadHandler(c *gin.Context) {
 	})
 }
 
-// Multipart Upload Handlers
+func respondExisting(c *gin.Context, cfg *S3Config, objectKey, filename, bucketType string) {
+	regBucket := bucketType
+	if regBucket == "" {
+		regBucket = "images"
+	}
+	if regErr := registerAssetInBackend(c.Request.Context(), c.GetHeader("Authorization"), objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket); regErr != nil {
+		log.Printf("[WARN] Asset registration failed for existing key %s: %v", objectKey, regErr)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"message":  "File already exists",
+		"url":      objectKey,
+		"filename": filename,
+		"full_url": fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey),
+	})
+}
+
+func checkFontSecurity(head []byte) error {
+	if len(head) >= 4 {
+		if head[0] == 'M' && head[1] == 'Z' {
+			return errors.New("security violation: Windows Executable/DLL files are not allowed")
+		}
+		if head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F' {
+			return errors.New("security violation: Linux Executable/ELF files are not allowed")
+		}
+	}
+	headLen := len(head)
+	if headLen > 200 {
+		headLen = 200
+	}
+	headStr := strings.ToLower(string(head[:headLen]))
+	if strings.Contains(headStr, "<?php") || strings.Contains(headStr, "<script") ||
+		strings.Contains(headStr, "<?xml") || strings.Contains(headStr, "<html") {
+		return errors.New("security violation: scripts, PHP, or HTML files are not allowed")
+	}
+	if strings.HasPrefix(headStr, "#!") {
+		return errors.New("security violation: shell scripts are not allowed")
+	}
+	return nil
+}
+
+func getContentType(ext string) string {
+	switch ext {
+	case ".jpeg", ".jpg":
+		return "image/jpeg"
+	case ".png":
+		return "image/png"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".avif":
+		return "image/avif"
+	case ".mp4":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	case ".mov":
+		return "video/quicktime"
+	case ".avi":
+		return "video/x-msvideo"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func getEnv(key, fallback string) string {
+	if value, ok := os.LookupEnv(key); ok {
+		return value
+	}
+	return fallback
+}
+
+// ---------------------------------------------------------------------------
+// Multipart Handlers (Client-driven chunked upload for SDK compatibility)
+// ---------------------------------------------------------------------------
 
 func initiateMultipartUploadHandler(c *gin.Context) {
-	targetBucketType := c.Query("bucket")
+	ctx := c.Request.Context()
+	targetBucketType := BucketType(c.Query("bucket"))
 	pathPrefix := c.Query("path")
 	gameSlug := c.Query("game")
 	filename := c.Query("filename")
 	contentType := c.Query("contentType")
 
-	if targetBucketType == "storage" {
+	if targetBucketType == BucketStorage {
 		if gameSlug == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "game slug is required for storage bucket"})
 			return
 		}
-		// Block generic slugs
-		genericSlugs := map[string]bool{"misc": true, "unknown": true, "pending": true, "unnamed-game": true}
-		if genericSlugs[strings.ToLower(gameSlug)] {
+		if isGenericSlug(gameSlug) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "generic game slugs are not allowed for storage bucket"})
 			return
 		}
@@ -538,11 +637,10 @@ func initiateMultipartUploadHandler(c *gin.Context) {
 
 	objectKey := generateObjectKey(pathPrefix, gameSlug, filename, "")
 
-	output, err := cfg.Client.CreateMultipartUpload(context.TODO(), &s3.CreateMultipartUploadInput{
+	output, err := cfg.Client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket:      aws.String(cfg.Bucket),
 		Key:         aws.String(objectKey),
 		ContentType: aws.String(contentType),
-		ACL:         "public-read",
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to initiate multipart upload: %v", err)})
@@ -558,6 +656,7 @@ func initiateMultipartUploadHandler(c *gin.Context) {
 }
 
 func uploadPartHandler(c *gin.Context) {
+	ctx := c.Request.Context()
 	uploadId := c.Query("uploadId")
 	key := c.Query("key")
 	partNumberStr := c.Query("partNumber")
@@ -573,24 +672,20 @@ func uploadPartHandler(c *gin.Context) {
 	fmt.Sscanf(partNumberStr, "%d", &partNumber)
 
 	isVideo := isVideoStr == "true"
-	// We need the client but we already have the bucket.
-	// We use bucket type to decide which client or bucket to use.
-	// For simplicity, we can try to guess from bucket name or just pass bucketType.
-	targetBucketType := c.Query("bucketType")
+	targetBucketType := BucketType(c.Query("bucketType"))
 	cfg, err := getS3Config(targetBucketType, isVideo)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 		return
 	}
 
-	// Read body
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read part data"})
 		return
 	}
 
-	output, err := cfg.Client.UploadPart(context.TODO(), &s3.UploadPartInput{
+	output, err := cfg.Client.UploadPart(ctx, &s3.UploadPartInput{
 		Bucket:     aws.String(bucket),
 		Key:        aws.String(key),
 		UploadId:   aws.String(uploadId),
@@ -618,10 +713,11 @@ type CompleteMultipartRequest struct {
 	Bucket     string               `json:"bucket" binding:"required"`
 	Parts      []LocalCompletedPart `json:"parts" binding:"required"`
 	IsVideo    bool                 `json:"isVideo"`
-	BucketType string               `json:"bucketType"`
+	BucketType BucketType           `json:"bucketType"`
 }
 
 func completeMultipartUploadHandler(c *gin.Context) {
+	ctx := c.Request.Context()
 	var req CompleteMultipartRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -634,7 +730,6 @@ func completeMultipartUploadHandler(c *gin.Context) {
 		return
 	}
 
-	// Convert local parts to AWS SDK types
 	completedParts := make([]types.CompletedPart, len(req.Parts))
 	for i, p := range req.Parts {
 		completedParts[i] = types.CompletedPart{
@@ -643,7 +738,7 @@ func completeMultipartUploadHandler(c *gin.Context) {
 		}
 	}
 
-	_, err = cfg.Client.CompleteMultipartUpload(context.TODO(), &s3.CompleteMultipartUploadInput{
+	_, err = cfg.Client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket:   aws.String(req.Bucket),
 		Key:      aws.String(req.Key),
 		UploadId: aws.String(req.UploadId),
@@ -657,11 +752,14 @@ func completeMultipartUploadHandler(c *gin.Context) {
 	}
 
 	authHeader := c.GetHeader("Authorization")
-	regBucket := req.BucketType
+	regBucket := string(req.BucketType)
 	if regBucket == "" {
 		regBucket = "storage"
 	}
-	go registerAssetInBackend(authHeader, req.Key, fmt.Sprintf("%s/%s", cfg.PublicURL, req.Key), regBucket)
+	if regErr := registerAssetInBackend(ctx, authHeader, req.Key, fmt.Sprintf("%s/%s", cfg.PublicURL, req.Key), regBucket); regErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Upload completed but failed to register asset in database: %v", regErr)})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":  "Upload completed successfully",
@@ -672,11 +770,12 @@ func completeMultipartUploadHandler(c *gin.Context) {
 }
 
 func abortMultipartUploadHandler(c *gin.Context) {
+	ctx := c.Request.Context()
 	uploadId := c.Query("uploadId")
 	key := c.Query("key")
 	bucket := c.Query("bucket")
 	isVideo := c.Query("isVideo") == "true"
-	bucketType := c.Query("bucketType")
+	bucketType := BucketType(c.Query("bucketType"))
 
 	if uploadId == "" || key == "" || bucket == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "uploadId, key, and bucket are required"})
@@ -689,7 +788,7 @@ func abortMultipartUploadHandler(c *gin.Context) {
 		return
 	}
 
-	_, err = cfg.Client.AbortMultipartUpload(context.TODO(), &s3.AbortMultipartUploadInput{
+	_, err = cfg.Client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(bucket),
 		Key:      aws.String(key),
 		UploadId: aws.String(uploadId),
@@ -702,59 +801,28 @@ func abortMultipartUploadHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "Upload aborted successfully"})
 }
 
-func getContentType(ext string) string {
-	switch ext {
-	// Images
-	case ".jpeg", ".jpg":
-		return "image/jpeg"
-	case ".png":
-		return "image/png"
-	case ".gif":
-		return "image/gif"
-	case ".webp":
-		return "image/webp"
-	case ".avif":
-		return "image/avif"
-	// Videos
-	case ".mp4":
-		return "video/mp4"
-	case ".webm":
-		return "video/webm"
-	case ".mov":
-		return "video/quicktime"
-	case ".avi":
-		return "video/x-msvideo"
-	default:
-		return "application/octet-stream"
-	}
-}
-
-// getEnv gets an environment variable or returns a default value
-func getEnv(key, fallback string) string {
-	if value, ok := os.LookupEnv(key); ok {
-		return value
-	}
-	return fallback
-}
+// ---------------------------------------------------------------------------
+// Delete
+// ---------------------------------------------------------------------------
 
 func deleteHandler(c *gin.Context) {
+	ctx := c.Request.Context()
 	key := c.Query("key")
-	targetBucketType := c.Query("bucket")
-	isVideoStr := c.Query("isVideo")
+	targetBucketType := BucketType(c.Query("bucket"))
+	isVideo := c.Query("isVideo") == "true"
 
 	if key == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "key query parameter is required"})
 		return
 	}
 
-	isVideo := isVideoStr == "true"
 	cfg, err := getS3Config(targetBucketType, isVideo)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 		return
 	}
 
-	_, err = cfg.Client.DeleteObject(context.TODO(), &s3.DeleteObjectInput{
+	_, err = cfg.Client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(cfg.Bucket),
 		Key:    aws.String(key),
 	})
@@ -766,10 +834,14 @@ func deleteHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "Object deleted successfully"})
 }
 
-func registerAssetInBackend(authHeader string, key string, fullUrl string, bucket string) {
+// ---------------------------------------------------------------------------
+// Backend asset registration
+// ---------------------------------------------------------------------------
+
+func registerAssetInBackend(ctx context.Context, authHeader, key, fullUrl, bucket string) error {
 	if backendAPIURL == "" {
 		log.Println("BACKEND_API_URL is not set; skipping asset registration")
-		return
+		return nil
 	}
 
 	payload := map[string]string{
@@ -779,14 +851,12 @@ func registerAssetInBackend(authHeader string, key string, fullUrl string, bucke
 	}
 	jsonPayload, err := json.Marshal(payload)
 	if err != nil {
-		log.Printf("Failed to marshal asset registration payload: %v", err)
-		return
+		return fmt.Errorf("failed to marshal asset registration payload: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/assets", backendAPIURL), bytes.NewBuffer(jsonPayload))
+	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/api/assets", backendAPIURL), bytes.NewBuffer(jsonPayload))
 	if err != nil {
-		log.Printf("Failed to create registration request: %v", err)
-		return
+		return fmt.Errorf("failed to create registration request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -794,19 +864,18 @@ func registerAssetInBackend(authHeader string, key string, fullUrl string, bucke
 		req.Header.Set("Authorization", authHeader)
 	}
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Printf("Failed to call asset registration: %v", err)
-		return
+		return fmt.Errorf("failed to call asset registration endpoint: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		bodyBytes, _ := io.ReadAll(resp.Body)
-		log.Printf("Asset registration returned status %d: %s", resp.StatusCode, string(bodyBytes))
-	} else {
-		log.Printf("Asset successfully registered in backend: key=%s", key)
+		return fmt.Errorf("asset registration returned non-OK status %d: %s", resp.StatusCode, string(bodyBytes))
 	}
-}
 
+	log.Printf("Asset successfully registered in backend: key=%s", key)
+	return nil
+}
