@@ -579,6 +579,20 @@ func getContentType(ext string) string {
 		return "video/quicktime"
 	case ".avi":
 		return "video/x-msvideo"
+	// Font formats
+	case ".ttf":
+		return "font/ttf"
+	case ".otf":
+		return "font/otf"
+	case ".woff":
+		return "font/woff"
+	case ".woff2":
+		return "font/woff2"
+	case ".zip":
+		return "application/zip"
+	case ".manifest":
+		return "text/plain"
+	// Unity AssetBundle and other binary blobs (no extension or unknown)
 	default:
 		return "application/octet-stream"
 	}
