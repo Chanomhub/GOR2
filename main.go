@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,10 +50,11 @@ const (
 )
 
 const (
-	maxFileSize    = 10 * 1024 * 1024   // 10 MB for images
-	maxVideoSize   = 500 * 1024 * 1024  // 500 MB for videos
-	maxStorageSize = 1000 * 1024 * 1024 // 1 GB for game storage
-	maxFontSize    = 20 * 1024 * 1024   // 20 MB for fonts
+	maxFileSize          = 10 * 1024 * 1024   // 10 MB for images
+	maxVideoSize         = 500 * 1024 * 1024  // 500 MB for videos
+	maxStorageSizeNonDev = 1000 * 1024 * 1024 // 1 GB for non-dev game storage
+	maxStorageSizeDev    = 5000 * 1024 * 1024 // 5 GB for verified dev game storage
+	maxFontSize          = 20 * 1024 * 1024   // 20 MB for fonts
 
 	sniffLen      = 3072             // bytes read from the start of the upload for type sniffing
 	s3PartSize    = 10 * 1024 * 1024 // 10 MB multipart chunks to R2
@@ -321,6 +323,41 @@ func JWTMiddleware() gin.HandlerFunc {
 		if claims, ok := token.Claims.(jwt.MapClaims); ok {
 			c.Set("user_id", claims["sub"])
 			c.Set("username", claims["username"])
+
+			isDev := false
+			if val, ok := claims["is_developer"]; ok {
+				if b, isBool := val.(bool); isBool {
+					isDev = b
+				}
+			} else if val, ok := claims["isDeveloper"]; ok {
+				if b, isBool := val.(bool); isBool {
+					isDev = b
+				}
+			} else if val, ok := claims["is_dev"]; ok {
+				if b, isBool := val.(bool); isBool {
+					isDev = b
+				}
+			}
+
+			if !isDev {
+				if rolesVal, ok := claims["roles"]; ok {
+					if rolesList, ok := rolesVal.([]interface{}); ok {
+						for _, r := range rolesList {
+							if rMap, ok := r.(map[string]interface{}); ok {
+								if roleName, ok := rMap["name"].(string); ok {
+									upperRole := strings.ToUpper(roleName)
+									if upperRole == "DEVELOPER" || upperRole == "ADMIN" || upperRole == "SUPERADMIN" || upperRole == "SUPER_ADMIN" {
+										isDev = true
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			c.Set("is_developer", isDev)
 		}
 
 		c.Next()
@@ -395,17 +432,33 @@ func uploadHandler(c *gin.Context) {
 
 	// 2. Enforce size limit based on classification, using the already-known
 	// multipart size (no need to read the whole body first).
+	isDev := false
+	if val, exists := c.Get("is_developer"); exists {
+		if b, ok := val.(bool); ok {
+			isDev = b
+		}
+	}
+
 	limit := maxFileSize
 	switch {
 	case targetBucketType == BucketStorage:
-		limit = maxStorageSize
+		if isDev {
+			limit = maxStorageSizeDev
+		} else {
+			limit = maxStorageSizeNonDev
+		}
 	case targetBucketType == BucketFonts:
 		limit = maxFontSize
 	case isVideo:
 		limit = maxVideoSize
 	}
 	if header.Size > int64(limit) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("File size exceeds the limit of %d MB", limit/1024/1024)})
+		limitInGB := float64(limit) / (1024 * 1024 * 1024)
+		if limitInGB >= 1.0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("File size exceeds the limit of %.0f GB", limitInGB)})
+		} else {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("File size exceeds the limit of %d MB", limit/1024/1024)})
+		}
 		return
 	}
 
@@ -625,6 +678,25 @@ func initiateMultipartUploadHandler(c *gin.Context) {
 		if isGenericSlug(gameSlug) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "generic game slugs are not allowed for storage bucket"})
 			return
+		}
+
+		isDev := false
+		if val, exists := c.Get("is_developer"); exists {
+			if b, ok := val.(bool); ok {
+				isDev = b
+			}
+		}
+		limit := maxStorageSizeNonDev
+		if isDev {
+			limit = maxStorageSizeDev
+		}
+
+		if fileSizeStr := c.Query("fileSize"); fileSizeStr != "" {
+			if sz, err := strconv.ParseInt(fileSizeStr, 10, 64); err == nil && sz > int64(limit) {
+				limitInGB := float64(limit) / (1024 * 1024 * 1024)
+				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("File size exceeds the limit of %.0f GB for your account status", limitInGB)})
+				return
+			}
 		}
 	}
 
