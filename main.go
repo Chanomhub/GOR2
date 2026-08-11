@@ -559,16 +559,22 @@ func uploadHandler(c *gin.Context) {
 	if regBucket == "" {
 		regBucket = "images"
 	}
-	if regErr := registerAssetInBackend(ctx, c.GetHeader("Authorization"), objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket); regErr != nil {
+	fileExt := strings.TrimPrefix(filepath.Ext(header.Filename), ".")
+	hashStr := hex.EncodeToString(hasher.Sum(nil))
+	if regErr := registerAssetInBackend(ctx, c.GetHeader("Authorization"), objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket, contentType, fileExt, header.Size, hashStr); regErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("File uploaded to storage but failed to register asset in database: %v", regErr)})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":  "File uploaded successfully",
-		"url":      objectKey,
-		"filename": header.Filename,
-		"full_url": fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey),
+		"message":         "File uploaded successfully",
+		"url":             objectKey,
+		"filename":        header.Filename,
+		"full_url":        fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey),
+		"mime_type":       contentType,
+		"extension":       fileExt,
+		"file_size_bytes": header.Size,
+		"checksum":        hashStr,
 	})
 }
 
@@ -577,7 +583,8 @@ func respondExisting(c *gin.Context, cfg *S3Config, objectKey, filename, bucketT
 	if regBucket == "" {
 		regBucket = "images"
 	}
-	if regErr := registerAssetInBackend(c.Request.Context(), c.GetHeader("Authorization"), objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket); regErr != nil {
+	fileExt := strings.TrimPrefix(filepath.Ext(filename), ".")
+	if regErr := registerAssetInBackend(c.Request.Context(), c.GetHeader("Authorization"), objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket, "", fileExt, 0, ""); regErr != nil {
 		log.Printf("[WARN] Asset registration failed for existing key %s: %v", objectKey, regErr)
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -842,7 +849,8 @@ func completeMultipartUploadHandler(c *gin.Context) {
 	if regBucket == "" {
 		regBucket = "storage"
 	}
-	if regErr := registerAssetInBackend(ctx, authHeader, req.Key, fmt.Sprintf("%s/%s", cfg.PublicURL, req.Key), regBucket); regErr != nil {
+	multiExt := strings.TrimPrefix(filepath.Ext(req.Key), ".")
+	if regErr := registerAssetInBackend(ctx, authHeader, req.Key, fmt.Sprintf("%s/%s", cfg.PublicURL, req.Key), regBucket, "", multiExt, 0, ""); regErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Upload completed but failed to register asset in database: %v", regErr)})
 		return
 	}
@@ -924,16 +932,20 @@ func deleteHandler(c *gin.Context) {
 // Backend asset registration
 // ---------------------------------------------------------------------------
 
-func registerAssetInBackend(ctx context.Context, authHeader, key, fullUrl, bucket string) error {
+func registerAssetInBackend(ctx context.Context, authHeader, key, fullUrl, bucket, mimeType, extension string, fileSizeBytes int64, checksum string) error {
 	if backendAPIURL == "" {
 		log.Println("BACKEND_API_URL is not set; skipping asset registration")
 		return nil
 	}
 
-	payload := map[string]string{
-		"key":    key,
-		"url":    fullUrl,
-		"bucket": bucket,
+	payload := map[string]interface{}{
+		"key":           key,
+		"url":           fullUrl,
+		"bucket":        bucket,
+		"mimeType":      mimeType,
+		"extension":     extension,
+		"fileSizeBytes": fileSizeBytes,
+		"checksum":      checksum,
 	}
 	jsonPayload, err := json.Marshal(payload)
 	if err != nil {
@@ -962,6 +974,6 @@ func registerAssetInBackend(ctx context.Context, authHeader, key, fullUrl, bucke
 		return fmt.Errorf("asset registration returned non-OK status %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
-	log.Printf("Asset successfully registered in backend: key=%s", key)
+	log.Printf("Asset successfully registered in backend: key=%s (mime=%s, size=%d)", key, mimeType, fileSizeBytes)
 	return nil
 }
