@@ -142,11 +142,17 @@ func generateObjectKey(pathPrefix, gameSlug, fileName, shortHash string) string 
 
 	prefix := ""
 	if pathPrefix != "" {
-		prefix = strings.Trim(pathPrefix, "/")
+		// Prevent path traversal by cleaning and rejecting '..' components
+		clean := filepath.ToSlash(filepath.Clean(pathPrefix))
+		clean = strings.Trim(clean, "/")
+		if clean != "." && !strings.HasPrefix(clean, "..") && !strings.Contains(clean, "/../") {
+			rePath := regexp.MustCompile(`[^a-zA-Z0-9.\-_/]`)
+			prefix = rePath.ReplaceAllString(clean, "_")
+		}
 	}
 
-	re := regexp.MustCompile(`[^a-zA-Z0-9.\-_]`)
-	safeName := re.ReplaceAllString(fileName, "_")
+	reSafe := regexp.MustCompile(`[^a-zA-Z0-9.\-_]`)
+	safeName := reSafe.ReplaceAllString(filepath.Base(fileName), "_")
 
 	// Final Structure: [prefix/][game-slug/]year/month/[hash/]safe_name
 	var parts []string
@@ -155,7 +161,8 @@ func generateObjectKey(pathPrefix, gameSlug, fileName, shortHash string) string 
 		parts = append(parts, prefix)
 	}
 	if gameSlug != "" && !isGenericSlug(gameSlug) {
-		parts = append(parts, gameSlug)
+		safeSlug := reSafe.ReplaceAllString(gameSlug, "_")
+		parts = append(parts, safeSlug)
 	}
 	parts = append(parts, fmt.Sprintf("%d/%02d", year, month))
 	if shortHash != "" {
@@ -513,10 +520,17 @@ func uploadHandler(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "path prefix (engine/version/lang/slug) is required for fonts bucket"})
 			return
 		}
+		cleanPrefix := filepath.ToSlash(filepath.Clean(pathPrefix))
+		cleanPrefix = strings.Trim(cleanPrefix, "/")
+		if cleanPrefix == "." || strings.HasPrefix(cleanPrefix, "..") || strings.Contains(cleanPrefix, "/../") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path prefix (path traversal detected)"})
+			return
+		}
 		re := regexp.MustCompile(`[^a-zA-Z0-9.\-_/]`)
-		safePrefix := re.ReplaceAllString(pathPrefix, "_")
-		safeFilename := re.ReplaceAllString(header.Filename, "_")
-		objectKey = strings.Trim(safePrefix, "/") + "/" + safeFilename
+		safePrefix := re.ReplaceAllString(cleanPrefix, "_")
+		reFile := regexp.MustCompile(`[^a-zA-Z0-9.\-_]`)
+		safeFilename := reFile.ReplaceAllString(filepath.Base(header.Filename), "_")
+		objectKey = safePrefix + "/" + safeFilename
 	} else {
 		hashString := hex.EncodeToString(hasher.Sum(nil))
 		shortHash := hashString[:8]
