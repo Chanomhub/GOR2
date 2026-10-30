@@ -47,6 +47,7 @@ const (
 	BucketImages  BucketType = ""        // default bucket, images/media -> cdn.chanomhub.com
 	BucketStorage BucketType = "storage" // game files -> storage.chanomhub.com
 	BucketFonts   BucketType = "fonts"   // fonts -> fonts.chanomhub.com
+	BucketMods    BucketType = "mods"    // mod files -> mods.chanomhub.com or storage.chanomhub.com/mods
 )
 
 const (
@@ -55,6 +56,8 @@ const (
 	maxStorageSizeNonDev = 1000 * 1024 * 1024 // 1 GB for non-dev game storage
 	maxStorageSizeDev    = 5000 * 1024 * 1024 // 5 GB for verified dev game storage
 	maxFontSize          = 20 * 1024 * 1024   // 20 MB for fonts
+	maxModSizeDefault    = 2000 * 1024 * 1024 // 2 GB for standard mod uploads
+	maxModSizeDev        = 5000 * 1024 * 1024 // 5 GB for verified creator mod uploads
 
 	sniffLen      = 3072             // bytes read from the start of the upload for type sniffing
 	s3PartSize    = 10 * 1024 * 1024 // 10 MB multipart chunks to R2
@@ -70,6 +73,7 @@ var (
 	// r2StoragePublicURL (Game Files)  -> storage.chanomhub.com
 	// r2VideoPublicURL (Videos)        -> videos.chanomhub.com
 	// r2FontsPublicURL (Fonts)         -> fonts.chanomhub.com
+	// r2ModsPublicURL (Mods)           -> mods.chanomhub.com (or falls back to storage.chanomhub.com)
 	// ------------------------------------
 
 	r2AccountID       = getEnv("R2_ACCOUNT_ID", "")
@@ -86,6 +90,9 @@ var (
 
 	r2FontsBucketName = getEnv("R2_FONTS_BUCKET_NAME", "")
 	r2FontsPublicURL  = getEnv("R2_FONTS_PUBLIC_URL", "")
+
+	r2ModsBucketName = getEnv("R2_MODS_BUCKET_NAME", "")
+	r2ModsPublicURL  = getEnv("R2_MODS_PUBLIC_URL", "")
 
 	s3Client      *s3.Client
 	s3Uploader    *manager.Uploader
@@ -120,6 +127,18 @@ func getS3Config(targetBucketType BucketType, isVideo bool) (*S3Config, error) {
 		}
 		return &S3Config{Client: s3Client, Bucket: r2StorageBucketName, PublicURL: r2StoragePublicURL}, nil
 
+	case BucketMods:
+		bucket := r2ModsBucketName
+		pubURL := r2ModsPublicURL
+		if bucket == "" {
+			bucket = r2StorageBucketName
+			pubURL = r2StoragePublicURL
+		}
+		if bucket == "" {
+			return nil, errors.New("mods bucket is not configured (set R2_MODS_BUCKET_NAME or R2_STORAGE_BUCKET_NAME)")
+		}
+		return &S3Config{Client: s3Client, Bucket: bucket, PublicURL: pubURL}, nil
+
 	default:
 		if isVideo {
 			if r2VideoBucketName == "" {
@@ -129,6 +148,26 @@ func getS3Config(targetBucketType BucketType, isVideo bool) (*S3Config, error) {
 		}
 		return &S3Config{Client: s3Client, Bucket: r2BucketName, PublicURL: r2PublicURL}, nil
 	}
+}
+
+func isAllowedModExtension(filename string) bool {
+	lower := strings.ToLower(filename)
+	if strings.HasSuffix(lower, ".tar.gz") {
+		return true
+	}
+	ext := filepath.Ext(lower)
+	allowed := map[string]bool{
+		".zip":    true,
+		".rar":    true,
+		".7z":     true,
+		".tar":    true,
+		".lpack":  true,
+		".jar":    true,
+		".pak":    true,
+		".json":   true,
+		".modpak": true,
+	}
+	return allowed[ext]
 }
 
 func isGenericSlug(slug string) bool {
@@ -222,6 +261,8 @@ func main() {
 	r2VideoPublicURL = getEnv("R2_VIDEO_PUBLIC_URL", "")
 	r2FontsBucketName = getEnv("R2_FONTS_BUCKET_NAME", "")
 	r2FontsPublicURL = getEnv("R2_FONTS_PUBLIC_URL", "")
+	r2ModsBucketName = getEnv("R2_MODS_BUCKET_NAME", "")
+	r2ModsPublicURL = getEnv("R2_MODS_PUBLIC_URL", "")
 	backendAPIURL = getEnv("BACKEND_API_URL", "http://localhost:3000")
 
 	if r2AccountID == "" || r2AccessKeyID == "" || r2SecretAccessKey == "" || r2BucketName == "" || r2PublicURL == "" {
@@ -430,9 +471,16 @@ func uploadHandler(c *gin.Context) {
 	isImage := strings.HasPrefix(contentType, "image/")
 	isVideo := strings.HasPrefix(contentType, "video/")
 
-	if targetBucketType != BucketStorage && targetBucketType != BucketFonts {
+	if targetBucketType != BucketStorage && targetBucketType != BucketFonts && targetBucketType != BucketMods {
 		if !isImage && !isVideo {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid file type. Only images and videos are allowed."})
+			return
+		}
+	}
+
+	if targetBucketType == BucketMods {
+		if !isAllowedModExtension(header.Filename) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid file extension for mods. Allowed extensions: .zip, .rar, .7z, .tar.gz, .lpack, .jar, .pak, .modpak"})
 			return
 		}
 	}
@@ -453,6 +501,12 @@ func uploadHandler(c *gin.Context) {
 			limit = maxStorageSizeDev
 		} else {
 			limit = maxStorageSizeNonDev
+		}
+	case targetBucketType == BucketMods:
+		if isDev {
+			limit = maxModSizeDev
+		} else {
+			limit = maxModSizeDefault
 		}
 	case targetBucketType == BucketFonts:
 		limit = maxFontSize
@@ -494,7 +548,7 @@ func uploadHandler(c *gin.Context) {
 	}
 
 	// 5. Image content validation (decode, not just header sniff) for non-storage buckets.
-	if targetBucketType != BucketStorage && targetBucketType != BucketFonts && isImage {
+	if targetBucketType != BucketStorage && targetBucketType != BucketFonts && targetBucketType != BucketMods && isImage {
 		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to seek temp file"})
 			return
@@ -664,6 +718,14 @@ func getContentType(ext string) string {
 		return "font/woff2"
 	case ".zip":
 		return "application/zip"
+	case ".7z":
+		return "application/x-7z-compressed"
+	case ".rar":
+		return "application/vnd.rar"
+	case ".jar":
+		return "application/java-archive"
+	case ".tar", ".gz":
+		return "application/x-tar"
 	case ".manifest":
 		return "text/plain"
 	// Unity AssetBundle and other binary blobs (no extension or unknown)
@@ -716,6 +778,30 @@ func initiateMultipartUploadHandler(c *gin.Context) {
 			if sz, err := strconv.ParseInt(fileSizeStr, 10, 64); err == nil && sz > int64(limit) {
 				limitInGB := float64(limit) / (1024 * 1024 * 1024)
 				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("File size exceeds the limit of %.0f GB for your account status", limitInGB)})
+				return
+			}
+		}
+	}
+
+	if targetBucketType == BucketMods {
+		if filename != "" && !isAllowedModExtension(filename) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid file extension for mods. Allowed extensions: .zip, .rar, .7z, .tar.gz, .lpack, .jar, .pak, .modpak"})
+			return
+		}
+		isDev := false
+		if val, exists := c.Get("is_developer"); exists {
+			if b, ok := val.(bool); ok {
+				isDev = b
+			}
+		}
+		limit := maxModSizeDefault
+		if isDev {
+			limit = maxModSizeDev
+		}
+		if fileSizeStr := c.Query("fileSize"); fileSizeStr != "" {
+			if sz, err := strconv.ParseInt(fileSizeStr, 10, 64); err == nil && sz > int64(limit) {
+				limitInGB := float64(limit) / (1024 * 1024 * 1024)
+				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("File size exceeds the limit of %.0f GB for mods", limitInGB)})
 				return
 			}
 		}
