@@ -263,6 +263,8 @@ func main() {
 	r2FontsPublicURL = getEnv("R2_FONTS_PUBLIC_URL", "")
 	r2ModsBucketName = getEnv("R2_MODS_BUCKET_NAME", "")
 	r2ModsPublicURL = getEnv("R2_MODS_PUBLIC_URL", "")
+	mfCookie = getEnv("MEDIAFIRE_COOKIE", "")
+	mfFolderKey = getEnv("MEDIAFIRE_FOLDER_KEY", "")
 	backendAPIURL = getEnv("BACKEND_API_URL", "http://localhost:3000")
 
 	if r2AccountID == "" || r2AccessKeyID == "" || r2SecretAccessKey == "" || r2BucketName == "" || r2PublicURL == "" {
@@ -546,6 +548,18 @@ func uploadHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to spool file to disk"})
 		return
 	}
+	hashStr := hex.EncodeToString(hasher.Sum(nil))
+
+	// 4b. Optional MediaFire destination (?dest=mediafire) — mods/storage only.
+	dest := c.Query("dest")
+	if dest == "mediafire" {
+		if targetBucketType != BucketMods && targetBucketType != BucketStorage {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "dest=mediafire is only supported for bucket=mods or bucket=storage"})
+			return
+		}
+		respondMediaFireUpload(c, ctx, tmpFile, header, hashStr)
+		return
+	}
 
 	// 5. Image content validation (decode, not just header sniff) for non-storage buckets.
 	if targetBucketType != BucketStorage && targetBucketType != BucketFonts && targetBucketType != BucketMods && isImage {
@@ -586,8 +600,7 @@ func uploadHandler(c *gin.Context) {
 		safeFilename := reFile.ReplaceAllString(filepath.Base(header.Filename), "_")
 		objectKey = safePrefix + "/" + safeFilename
 	} else {
-		hashString := hex.EncodeToString(hasher.Sum(nil))
-		shortHash := hashString[:8]
+		shortHash := hashStr[:8]
 		objectKey = generateObjectKey(pathPrefix, gameSlug, header.Filename, shortHash)
 	}
 
@@ -628,7 +641,6 @@ func uploadHandler(c *gin.Context) {
 		regBucket = "images"
 	}
 	fileExt := strings.TrimPrefix(filepath.Ext(header.Filename), ".")
-	hashStr := hex.EncodeToString(hasher.Sum(nil))
 	if regErr := registerAssetInBackend(ctx, c.GetHeader("Authorization"), objectKey, fmt.Sprintf("%s/%s", cfg.PublicURL, objectKey), regBucket, contentType, fileExt, header.Size, hashStr); regErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("File uploaded to storage but failed to register asset in database: %v", regErr)})
 		return
