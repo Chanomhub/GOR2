@@ -174,6 +174,90 @@ func isGenericSlug(slug string) bool {
 	return genericSlugs[strings.ToLower(slug)]
 }
 
+var activeContentExts = map[string]bool{
+	".html": true, ".htm": true, ".xhtml": true, ".svg": true, ".svgz": true,
+	".js": true, ".mjs": true, ".php": true, ".xml": true, ".swf": true,
+}
+
+var mediaExts = map[string]bool{
+	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true,
+	".avif": true, ".mp4": true, ".webm": true, ".mov": true, ".avi": true,
+	".mkv": true,
+}
+
+var fontExts = map[string]bool{
+	".ttf": true, ".otf": true, ".woff": true, ".woff2": true,
+}
+
+// validateMultipartUploadMeta derives the stored Content-Type from the file
+// extension and rejects active content, matching the direct /upload gates.
+func validateMultipartUploadMeta(bucketType BucketType, filename string) (string, error) {
+	lower := strings.ToLower(filename)
+	ext := filepath.Ext(lower)
+	if activeContentExts[ext] {
+		return "", errors.New("invalid file type: active content is not allowed")
+	}
+	switch bucketType {
+	case BucketFonts:
+		if !fontExts[ext] {
+			return "", errors.New("invalid file extension for fonts")
+		}
+	case BucketMods:
+		if !isAllowedModExtension(lower) {
+			return "", errors.New("invalid file extension for mods")
+		}
+	case BucketStorage:
+		// arbitrary data files; active content already rejected above
+	default: // images/video bucket
+		if !mediaExts[ext] {
+			return "", errors.New("invalid file extension. Only images and videos are allowed.")
+		}
+	}
+	return getContentType(ext), nil
+}
+
+func isFontMagic(head []byte) bool {
+	if len(head) < 4 {
+		return false
+	}
+	switch string(head[:4]) {
+	case "\x00\x01\x00\x00", "OTTO", "true", "ttcf", "wOFF", "wOF2":
+		return true
+	}
+	return false
+}
+
+// validateMultipartContent checks the first bytes of the upload against the
+// extension in its object key (the bucket query param is caller-supplied).
+func validateMultipartContent(key string, data []byte) error {
+	ext := strings.ToLower(filepath.Ext(key))
+	if activeContentExts[ext] {
+		return errors.New("invalid file type: active content is not allowed")
+	}
+	head := data
+	if len(head) > sniffLen {
+		head = head[:sniffLen]
+	}
+	if len(head) == 0 {
+		return errors.New("empty upload")
+	}
+	if err := checkFontSecurity(head); err != nil {
+		return err
+	}
+	switch {
+	case fontExts[ext]:
+		if !isFontMagic(head) {
+			return errors.New("content does not match a font file")
+		}
+	case mediaExts[ext]:
+		detected := mimetype.Detect(head).String()
+		if !strings.HasPrefix(detected, "image/") && !strings.HasPrefix(detected, "video/") {
+			return errors.New("content does not match an image or video file")
+		}
+	}
+	return nil
+}
+
 func generateObjectKey(pathPrefix, gameSlug, fileName, shortHash string) string {
 	now := time.Now()
 	year := now.Year()
@@ -830,9 +914,12 @@ func initiateMultipartUploadHandler(c *gin.Context) {
 		isVideo = true
 	}
 
-	if contentType == "" {
-		contentType = getContentType(ext)
+	derivedType, metaErr := validateMultipartUploadMeta(targetBucketType, filename)
+	if metaErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": metaErr.Error()})
+		return
 	}
+	contentType = derivedType
 
 	cfg, err := getS3Config(targetBucketType, isVideo)
 	if err != nil {
@@ -890,6 +977,13 @@ func uploadPartHandler(c *gin.Context) {
 		return
 	}
 
+	if partNumber == 1 {
+		if err := validateMultipartContent(key, body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
 	output, err := cfg.Client.UploadPart(ctx, &s3.UploadPartInput{
 		Bucket:     aws.String(bucket),
 		Key:        aws.String(key),
@@ -926,6 +1020,18 @@ func completeMultipartUploadHandler(c *gin.Context) {
 	var req CompleteMultipartRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	hasFirstPart := false
+	for _, p := range req.Parts {
+		if p.PartNumber == 1 {
+			hasFirstPart = true
+			break
+		}
+	}
+	if !hasFirstPart {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Multipart upload must include part 1"})
 		return
 	}
 
